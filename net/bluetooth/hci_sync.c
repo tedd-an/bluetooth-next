@@ -1759,8 +1759,11 @@ int hci_enable_ext_advertising_sync(struct hci_dev *hdev, u8 instance)
 			hci_dev_unlock(hdev);
 			return -EINVAL;
 		}
-		/* If already enabled there is nothing to do */
-		if (adv->enabled) {
+		/* If already enabled there is nothing to do, and an instance
+		 * whose advertising has timed out stays as it is until it is
+		 * added again.
+		 */
+		if (adv->enabled || adv->expired) {
 			hci_dev_unlock(hdev);
 			return 0;
 		}
@@ -1805,7 +1808,20 @@ int hci_enable_ext_advertising_sync(struct hci_dev *hdev, u8 instance)
 
 int hci_start_ext_adv_sync(struct hci_dev *hdev, u8 instance)
 {
+	struct adv_info *adv;
+	bool expired;
 	int err;
+
+	/* Leave the set of an instance whose advertising has timed out as it
+	 * is: its periodic advertising goes on.
+	 */
+	hci_dev_lock(hdev);
+	adv = instance ? hci_find_adv_instance(hdev, instance) : NULL;
+	expired = adv && adv->expired;
+	hci_dev_unlock(hdev);
+
+	if (expired)
+		return 0;
 
 	err = hci_setup_ext_adv_instance_sync(hdev, instance);
 	if (err)
@@ -1896,7 +1912,7 @@ static int hci_set_per_adv_params_sync(struct hci_dev *hdev, u8 instance,
 				     sizeof(cp), &cp, HCI_CMD_TIMEOUT);
 }
 
-static int hci_set_per_adv_data_sync(struct hci_dev *hdev, u8 instance)
+int hci_set_per_adv_data_sync(struct hci_dev *hdev, u8 instance)
 	__context_unsafe(/* conditional locking */)
 {
 	DEFINE_FLEX(struct hci_cp_le_set_per_adv_data, pdu, data, length,
@@ -1910,7 +1926,7 @@ static int hci_set_per_adv_data_sync(struct hci_dev *hdev, u8 instance)
 		adv = hci_find_adv_instance(hdev, instance);
 		if (!adv || !adv->periodic) {
 			hci_dev_unlock(hdev);
-			return 0;
+			return -EINVAL;
 		}
 	}
 
@@ -1966,6 +1982,104 @@ static int hci_enable_per_advertising_sync(struct hci_dev *hdev, u8 instance)
 	hci_dev_unlock(hdev);
 
 	return 0;
+}
+
+/* Set the periodic advertising parameters of an instance made periodic over
+ * MGMT. An instance with subevents is Periodic Advertising with Responses and
+ * takes the [v2] command.
+ */
+int hci_set_per_adv_instance_params_sync(struct hci_dev *hdev, u8 instance)
+{
+	struct hci_cp_le_set_per_adv_params_v2 cp;
+	struct adv_info *adv;
+	u16 min_interval, max_interval;
+
+	memset(&cp, 0, sizeof(cp));
+
+	hci_dev_lock(hdev);
+
+	adv = hci_find_adv_instance(hdev, instance);
+	if (!adv || !adv->periodic) {
+		hci_dev_unlock(hdev);
+		return -EINVAL;
+	}
+
+	min_interval = adv->per_adv.min_interval;
+	max_interval = adv->per_adv.max_interval;
+
+	cp.handle = adv->handle;
+	cp.min_interval = cpu_to_le16(min_interval);
+	cp.max_interval = cpu_to_le16(max_interval);
+	cp.periodic_properties = 0x0000;
+	cp.num_subevents = adv->per_adv.num_subevents;
+	cp.subevent_interval = adv->per_adv.subevent_interval;
+	cp.response_slot_delay = adv->per_adv.response_slot_delay;
+	cp.response_slot_spacing = adv->per_adv.response_slot_spacing;
+	cp.num_response_slots = adv->per_adv.num_response_slots;
+
+	hci_dev_unlock(hdev);
+
+	if (!cp.num_subevents)
+		return hci_set_per_adv_params_sync(hdev, instance, min_interval,
+						   max_interval);
+
+	return __hci_cmd_sync_status(hdev, HCI_OP_LE_SET_PER_ADV_PARAMS_V2,
+				     sizeof(cp), &cp, HCI_CMD_TIMEOUT);
+}
+
+/* The answer to LE Periodic Advertising Subevent Data Request: the data of
+ * num_subevents subevents of the train on the advertising set handle, as
+ * entries of struct hci_le_per_adv_subevent_data, len octets in all.
+ */
+int hci_set_per_adv_subevent_data_sync(struct hci_dev *hdev, u8 handle,
+				       u8 num_subevents, const void *subevents,
+				       u8 len)
+{
+	DEFINE_RAW_FLEX(struct hci_cp_le_set_per_adv_subevent_data, cp,
+			subevents, HCI_MAX_PER_ADV_SUBEVENT_DATA_LEN);
+
+	if (len > HCI_MAX_PER_ADV_SUBEVENT_DATA_LEN)
+		return -EINVAL;
+
+	cp->handle = handle;
+	cp->num_subevents = num_subevents;
+	memcpy(cp->subevents, subevents, len);
+
+	return __hci_cmd_sync_status(hdev, HCI_OP_LE_SET_PER_ADV_SUBEVENT_DATA,
+				     struct_size(cp, subevents, len), cp,
+				     HCI_CMD_TIMEOUT);
+}
+
+/* Enable the periodic advertising of an instance made periodic over MGMT,
+ * once its advertising set is enabled. If that fails the set is disabled
+ * again: the instance is not advertised without its train.
+ */
+int hci_enable_per_adv_instance_sync(struct hci_dev *hdev, u8 instance)
+{
+	struct adv_info *adv;
+	bool periodic, enabled;
+	int err;
+
+	hci_dev_lock(hdev);
+	adv = hci_find_adv_instance(hdev, instance);
+	periodic = adv && adv->periodic;
+	enabled = adv && adv->enabled;
+	hci_dev_unlock(hdev);
+
+	if (!periodic)
+		return 0;
+
+	/* Set Advertising may have taken the advertising set for global
+	 * advertising while it was enabled: no train on it then.
+	 */
+	if (!enabled)
+		return -EBUSY;
+
+	err = hci_enable_per_advertising_sync(hdev, instance);
+	if (err)
+		hci_disable_ext_adv_instance_sync(hdev, instance);
+
+	return err;
 }
 
 /* Checks if periodic advertising data contains a Basic Announcement and if it
@@ -2044,6 +2158,15 @@ int hci_start_per_adv_sync(struct hci_dev *hdev, u8 instance, u8 sid,
 	hci_disable_per_advertising_sync(hdev, instance);
 
 	if (instance) {
+		/* Disable the advertising of an instance which exists before
+		 * it is turned into periodic advertising: a timeout which
+		 * ends meanwhile would mark the instance as expired, and its
+		 * advertising would not be enabled below.
+		 */
+		err = hci_disable_ext_adv_instance_sync(hdev, instance);
+		if (err && err != -EINVAL)
+			return err;
+
 		hci_dev_lock(hdev);
 
 		adv = hci_find_adv_instance(hdev, instance);
@@ -2061,8 +2184,13 @@ int hci_start_per_adv_sync(struct hci_dev *hdev, u8 instance, u8 sid,
 				}
 			}
 
-			/* Turn it into periodic advertising */
+			/* Turn it into periodic advertising, with the
+			 * parameters given here.
+			 */
 			adv->periodic = true;
+			adv->expired = false;
+			adv->pending = false;
+			memset(&adv->per_adv, 0, sizeof(adv->per_adv));
 			adv->per_adv_data_len = data_len;
 			if (data)
 				memcpy(adv->per_adv_data, data, data_len);
@@ -2248,13 +2376,37 @@ int hci_enable_advertising(struct hci_dev *hdev)
 	return hci_cmd_sync_queue(hdev, enable_advertising_sync, NULL, NULL);
 }
 
+/* Instance 0 stands for the advertising set with handle 0x00, which an
+ * instance uses as well if the controller has a single set: disable the
+ * periodic advertising of that instance.
+ */
+static void hci_disable_per_adv_handle_0_sync(struct hci_dev *hdev)
+{
+	struct adv_info *adv;
+	u8 instance = 0;
+
+	hci_dev_lock(hdev);
+
+	list_for_each_entry(adv, &hdev->adv_instances, list) {
+		if (!adv->handle && adv->periodic_enabled) {
+			instance = adv->instance;
+			break;
+		}
+	}
+
+	hci_dev_unlock(hdev);
+
+	if (instance)
+		hci_disable_per_advertising_sync(hdev, instance);
+}
+
 int hci_remove_ext_adv_instance_sync(struct hci_dev *hdev, u8 instance,
 				     struct sock *sk)
 {
 	struct adv_info *adv = NULL;
 	u8 handle = instance;
 	bool global = false;
-	int err;
+	int err, pa_err = 0;
 
 	if (!ext_adv_capable(hdev))
 		return 0;
@@ -2262,6 +2414,16 @@ int hci_remove_ext_adv_instance_sync(struct hci_dev *hdev, u8 instance,
 	err = hci_disable_ext_adv_instance_sync(hdev, instance);
 	if (err)
 		return err;
+
+	/* The controller refuses to remove an advertising set which has
+	 * periodic advertising enabled. If disabling it fails, the result
+	 * of the removal below decides: the controller may not have the set
+	 * any more.
+	 */
+	if (instance)
+		pa_err = hci_disable_per_advertising_sync(hdev, instance);
+	else
+		hci_disable_per_adv_handle_0_sync(hdev);
 
 	if (instance) {
 		hci_dev_lock(hdev);
@@ -2293,6 +2455,12 @@ int hci_remove_ext_adv_instance_sync(struct hci_dev *hdev, u8 instance,
 					       HCI_CMD_TIMEOUT, sk);
 		if (err)
 			return err;
+	} else if (pa_err) {
+		/* No removal is sent, so nothing has shown whether periodic
+		 * advertising is still enabled: return the error of disabling
+		 * it, and the instance keeps its periodic_enabled mark.
+		 */
+		return pa_err;
 	}
 
 	/* hci_cc_le_remove_adv_set() removes the instance numbered as the
@@ -2349,6 +2517,15 @@ int hci_schedule_adv_instance_sync(struct hci_dev *hdev, u8 instance,
 		return -ENOENT;
 	}
 
+	/* An instance whose advertising has timed out is not advertised
+	 * again by itself, and a periodic instance not before Add Extended
+	 * Advertising Data, which also starts its train.
+	 */
+	if (adv->expired || (adv->periodic && adv->pending)) {
+		hci_dev_unlock(hdev);
+		return 0;
+	}
+
 	/* A zero timeout means unlimited advertising. As long as there is
 	 * only one instance, duration should be ignored. We still set a timeout
 	 * in case further instances are being added later on.
@@ -2392,6 +2569,42 @@ int hci_schedule_adv_instance_sync(struct hci_dev *hdev, u8 instance,
 	return hci_start_adv_sync(hdev, instance);
 }
 
+/* Copy the instance identifiers in list order under hdev->lock.
+ * There are at most U8_MAX instances, with identifiers 1..U8_MAX.
+ * Callers can then wait for commands without retaining list pointers.
+ */
+static size_t adv_instance_list_copy(struct hci_dev *hdev, u8 *ids)
+{
+	struct adv_info *adv;
+	size_t n = 0;
+
+	hci_dev_lock(hdev);
+
+	list_for_each_entry(adv, &hdev->adv_instances, list)
+		ids[n++] = adv->instance;
+
+	hci_dev_unlock(hdev);
+
+	return n;
+}
+
+/* The controller refuses to clear the advertising sets while one of them has
+ * periodic advertising enabled. An error does not end this: the controller
+ * may not have the set any more, and the result of LE Clear Advertising Sets,
+ * which follows, decides.
+ */
+void hci_disable_per_advertising_all_sync(struct hci_dev *hdev)
+{
+	u8 ids[U8_MAX];
+	size_t i, n;
+
+	n = adv_instance_list_copy(hdev, ids);
+
+	/* Does nothing for an instance without periodic advertising */
+	for (i = 0; i < n; i++)
+		hci_disable_per_advertising_sync(hdev, ids[i]);
+}
+
 static int hci_clear_adv_sets_sync(struct hci_dev *hdev, struct sock *sk)
 {
 	int err;
@@ -2403,6 +2616,8 @@ static int hci_clear_adv_sets_sync(struct hci_dev *hdev, struct sock *sk)
 	err = hci_disable_ext_adv_instance_sync(hdev, 0x00);
 	if (err)
 		return err;
+
+	hci_disable_per_advertising_all_sync(hdev);
 
 	return __hci_cmd_sync_status_sk(hdev, HCI_OP_LE_CLEAR_ADV_SETS,
 					0, NULL, 0, HCI_CMD_TIMEOUT, sk);
@@ -2991,25 +3206,6 @@ static int hci_pause_advertising_sync(struct hci_dev *hdev)
 	return 0;
 }
 
-/* Copy the instance identifiers in list order under hdev->lock.
- * There are at most U8_MAX instances, with identifiers 1..U8_MAX.
- * Callers can then wait for commands without retaining list pointers.
- */
-static size_t adv_instance_list_copy(struct hci_dev *hdev, u8 *ids)
-{
-	struct adv_info *adv;
-	size_t n = 0;
-
-	hci_dev_lock(hdev);
-
-	list_for_each_entry(adv, &hdev->adv_instances, list)
-		ids[n++] = adv->instance;
-
-	hci_dev_unlock(hdev);
-
-	return n;
-}
-
 /* This function enables all user advertising instances */
 static int hci_resume_advertising_sync(struct hci_dev *hdev)
 {
@@ -3036,6 +3232,21 @@ static int hci_resume_advertising_sync(struct hci_dev *hdev)
 
 		/* Call for each tracked instance to be re-enabled */
 		for (i = 0; i < n; i++) {
+			struct adv_info *adv;
+			bool skip;
+
+			/* A periodic instance is not advertised before Add
+			 * Extended Advertising Data, which also starts its
+			 * train.
+			 */
+			hci_dev_lock(hdev);
+			adv = hci_find_adv_instance(hdev, ids[i]);
+			skip = adv && adv->periodic && adv->pending;
+			hci_dev_unlock(hdev);
+
+			if (skip)
+				continue;
+
 			err = hci_enable_ext_advertising_sync(hdev,
 							      ids[i]);
 			if (!err)
@@ -5002,6 +5213,14 @@ static int hci_le_set_event_mask_sync(struct hci_dev *hdev)
 	if (ll_ext_feature_capable(hdev))
 		events[5] |= BIT(2);
 
+	/* Not while suspended: a train with responses goes on, and the host
+	 * cannot answer its events.
+	 */
+	if (pawr_adv_capable(hdev) && !hdev->pawr_events_paused) {
+		events[4] |= 0x40;	/* LE PA Subevent Data Request */
+		events[4] |= 0x80;	/* LE PA Response Report */
+	}
+
 	if (le_cs_capable(hdev)) {
 		/* Channel Sounding events */
 		events[5] |= 0x08;	/* LE CS Read Remote Supported Cap Complete event */
@@ -6292,6 +6511,11 @@ int hci_dev_close_sync(struct hci_dev *hdev)
 		hci_dev_clear_flag(hdev, HCI_LIMITED_DISCOVERABLE);
 	}
 
+	/* No resume follows a suspend if the controller is closed meanwhile,
+	 * and its events are set up again when it is opened.
+	 */
+	hdev->pawr_events_paused = false;
+
 	if (hci_dev_test_and_clear_flag(hdev, HCI_SERVICE_CACHE))
 		cancel_delayed_work(&hdev->service_cache);
 
@@ -7243,6 +7467,50 @@ static int hci_pause_scan_sync(struct hci_dev *hdev)
 	return 0;
 }
 
+/* Periodic advertising is not paused with the other advertising. A train with
+ * responses then asks for the data of its subevents all the time, which wakes
+ * a suspended host if the controller can do that: mask the events of
+ * Periodic Advertising with Responses until the host resumes. The controller
+ * should send the subevents without data meanwhile, so the devices which are
+ * synchronized to the train can stay so.
+ */
+static int hci_pause_pawr_events_sync(struct hci_dev *hdev)
+{
+	struct adv_info *adv;
+	bool pawr = false;
+
+	if (!pawr_adv_capable(hdev) || hdev->pawr_events_paused)
+		return 0;
+
+	hci_dev_lock(hdev);
+
+	list_for_each_entry(adv, &hdev->adv_instances, list) {
+		if (adv->periodic && adv->per_adv.num_subevents) {
+			pawr = true;
+			break;
+		}
+	}
+
+	hci_dev_unlock(hdev);
+
+	if (!pawr)
+		return 0;
+
+	hdev->pawr_events_paused = true;
+
+	return hci_le_set_event_mask_sync(hdev);
+}
+
+static int hci_resume_pawr_events_sync(struct hci_dev *hdev)
+{
+	if (!hdev->pawr_events_paused)
+		return 0;
+
+	hdev->pawr_events_paused = false;
+
+	return hci_le_set_event_mask_sync(hdev);
+}
+
 /* This function performs the HCI suspend procedures in the follow order:
  *
  * Pause discovery (active scanning/inquiry)
@@ -7272,6 +7540,9 @@ int hci_suspend_sync(struct hci_dev *hdev)
 
 	/* Pause other advertisements */
 	hci_pause_advertising_sync(hdev);
+
+	/* Keep a train with responses from waking the host */
+	hci_pause_pawr_events_sync(hdev);
 
 	/* Suspend monitor filters */
 	hci_suspend_monitor_sync(hdev);
@@ -7386,6 +7657,9 @@ int hci_resume_sync(struct hci_dev *hdev)
 
 	/* Restore event mask */
 	hci_set_event_mask_sync(hdev);
+
+	/* Let a train with responses ask for its data again */
+	hci_resume_pawr_events_sync(hdev);
 
 	/* Clear any event filters and restore scan state */
 	hci_clear_event_filter_sync(hdev);
