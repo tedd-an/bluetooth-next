@@ -12,6 +12,9 @@
 #define BTINTEL_PCIE_CSR_BASE			(0x000)
 #define BTINTEL_PCIE_CSR_FUNC_CTRL_REG		(BTINTEL_PCIE_CSR_BASE + 0x024)
 #define BTINTEL_PCIE_CSR_HW_REV_REG		(BTINTEL_PCIE_CSR_BASE + 0x028)
+#define BTINTEL_PCIE_CSR_FUNC_SCRATCH_CSR	(BTINTEL_PCIE_CSR_BASE + 0x02C)
+#define BTINTEL_PCIE_SUBSYSTEM_ID_PEP		0x0012
+#define BTINTEL_PCIE_TOP_SILENT_REQUEST		BIT(9)
 #define BTINTEL_PCIE_CSR_RF_ID_REG		(BTINTEL_PCIE_CSR_BASE + 0x09C)
 #define BTINTEL_PCIE_CSR_BOOT_STAGE_REG		(BTINTEL_PCIE_CSR_BASE + 0x108)
 #define BTINTEL_PCIE_CSR_IPC_CONTROL_REG	(BTINTEL_PCIE_CSR_BASE + 0x10C)
@@ -180,7 +183,6 @@ enum {
 	BTINTEL_PCIE_COREDUMP_INPROGRESS,
 	BTINTEL_PCIE_FWTRIGGER_DUMP_INPROGRESS,
 	BTINTEL_PCIE_USER_TRIGGERED_DUMP,
-	BTINTEL_PCIE_RECOVERY_IN_PROGRESS,
 	BTINTEL_PCIE_HWRFKILL_ON,
 	BTINTEL_PCIE_HW_RFKILL_STATE_CHECK,
 	BTINTEL_PCIE_SETUP_DONE,
@@ -213,17 +215,21 @@ enum msix_mbox_int_causes {
 	BTINTEL_PCIE_CSR_MBOX_STATUS_MBOX4 = BIT(3), /* cause MBOX4 */
 };
 
-enum btintel_pcie_reset_type {
-	BTINTEL_PCIE_IOSF_PRR_FLR = 0,
-	BTINTEL_PCIE_IOSF_PRR_PLDR = 1,
-};
-
 enum btintel_pcie_mbox_msg {
 	BTINTEL_PCIE_NO_USE = 0,
 	BTINTEL_PCIE_TOP_SILENT_RESET,
 	BTINTEL_PCIE_SB_AUDIO_DEVICE_REPORT,
 	BTINTEL_PCIE_BUILD_SPECIFIC_RESOURCES_MAPPING,
 	BTINTEL_PCIE_LAST_MESSAGE = 4095
+};
+
+enum btintel_pcie_mbox2_msg {
+	BTINTEL_PCIE_TOP_RESET_WIFI_REQUEST = 257, /* 0x101 */
+	BTINTEL_PCIE_TOP_RESET_WIFI_ACK = 513, /* 0x201 */
+	BTINTEL_PCIE_TOP_RESET_WIFI_NACK = 514, /* 0x202 */
+	BTINTEL_PCIE_TOP_RESET_WIFI_REQ_ROLE_SWITCH = 515, /* 0x203 */
+	BTINTEL_PCIE_TOP_RESET_WIFI_NO_RESPONSE = 771, /* 0x303 */
+	BTINTEL_PCIE_TOP_RESET_WIFI_RESPONSE_INVALID = 4095, /* 0xFFF */
 };
 
 #define BTINTEL_PCIE_MSIX_NON_AUTO_CLEAR_CAUSE	BIT(7)
@@ -881,7 +887,7 @@ struct btintel_pcie_data {
 	struct sk_buff_head	rx_skb_q;
 	struct work_struct	rx_work;
 	struct delayed_work	hw_rfkill_work;
-	struct work_struct      reset_work;
+	struct btintel_reset	*reset;
 
 	struct workqueue_struct	*dump_workqueue;
 	struct work_struct	coredump_work;
@@ -903,7 +909,6 @@ struct btintel_pcie_data {
 	struct txq	txq;
 	struct rxq	rxq;
 	u32	alive_intr_ctxt;
-	enum btintel_pcie_reset_type	reset_type;
 	struct btintel_pcie_dbgc	dbgc;
 	struct btintel_pcie_mdbgc	mdbgc;
 	struct btintel_pcie_dump_header dmp_hdr;
@@ -918,21 +923,31 @@ struct btintel_pcie_data {
 	bool		pcie_alloc_init;
 };
 
+#if IS_ENABLED(CONFIG_BT_INTEL_PCIE_KUNIT_TEST)
+#include <kunit/static_stub.h>
+#define btintel_test_redirect KUNIT_STATIC_STUB_REDIRECT
+#else
+#define btintel_test_redirect(...) do { } while (0)
+#endif
+
 static inline u32 btintel_pcie_rd_reg32(struct btintel_pcie_data *data,
 					u32 offset)
 {
+	btintel_test_redirect(btintel_pcie_rd_reg32, data, offset);
 	return ioread32(data->base_addr + offset);
 }
 
 static inline void btintel_pcie_wr_reg8(struct btintel_pcie_data *data,
 					u32 offset, u8 val)
 {
+	btintel_test_redirect(btintel_pcie_wr_reg8, data, offset, val);
 	iowrite8(val, data->base_addr + offset);
 }
 
 static inline void btintel_pcie_wr_reg32(struct btintel_pcie_data *data,
 					 u32 offset, u32 val)
 {
+	btintel_test_redirect(btintel_pcie_wr_reg32, data, offset, val);
 	iowrite32(val, data->base_addr + offset);
 }
 
@@ -941,9 +956,9 @@ static inline void btintel_pcie_set_reg_bits(struct btintel_pcie_data *data,
 {
 	u32 r;
 
-	r = ioread32(data->base_addr + offset);
+	r = btintel_pcie_rd_reg32(data, offset);
 	r |= bits;
-	iowrite32(r, data->base_addr + offset);
+	btintel_pcie_wr_reg32(data, offset, r);
 }
 
 static inline void btintel_pcie_clr_reg_bits(struct btintel_pcie_data *data,
@@ -951,9 +966,9 @@ static inline void btintel_pcie_clr_reg_bits(struct btintel_pcie_data *data,
 {
 	u32 r;
 
-	r = ioread32(data->base_addr + offset);
+	r = btintel_pcie_rd_reg32(data, offset);
 	r &= ~bits;
-	iowrite32(r, data->base_addr + offset);
+	btintel_pcie_wr_reg32(data, offset, r);
 }
 
 /* Caller must hold MAC access. The address/data register pair is accessed
